@@ -22,6 +22,7 @@ public class FeatureRequest {
     Optional<String> payload = Optional.empty();
     String user = "";
     Set<String> groups = new HashSet<>();
+    Set<String> projects = new HashSet<>();
 
 
     /**
@@ -47,6 +48,7 @@ public class FeatureRequest {
         req.errorStrategy= this.errorStrategy;
         req.ignoreCache = this.ignoreCache;
         req.groups = this.groups;
+        req.projects = new HashSet<>(this.projects);
 
         return req;
     }
@@ -175,6 +177,36 @@ public class FeatureRequest {
     }
 
     /**
+     * Add provided project for this request
+     * @param project project to add to this request
+     * @return this request modified with new project
+     */
+    public FeatureRequest withProject(String project) {
+        this.projects.add(project);
+        return this;
+    }
+
+    /**
+     * Add provided projects for this request
+     * @param projects projects to add to this request
+     * @return this request modified with new projects
+     */
+    public FeatureRequest withProjects(String... projects) {
+        this.projects.addAll(Arrays.asList(projects));
+        return this;
+    }
+
+    /**
+     * Add provided projects for this request
+     * @param projects projects to add to this request
+     * @return this request modified with new projects
+     */
+    public FeatureRequest withProjects(Set<String> projects) {
+        this.projects.addAll(projects);
+        return this;
+    }
+
+    /**
      * Whether this request should ignore cache
      * @param ignoreCache indicate if this feature should ignore cache
      * @return this request modified with cache use indication
@@ -223,6 +255,14 @@ public class FeatureRequest {
      */
     public Set<String> getFeatures() {
         return features.keySet();
+    }
+
+    /**
+     * Project ids for this request
+     * @return String project ids for this request
+     */
+    public Set<String> getProjects() {
+        return projects;
     }
 
     /**

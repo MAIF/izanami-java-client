@@ -18,7 +18,6 @@ import java.net.http.HttpRequest;
 import java.net.http.HttpResponse;
 import java.time.Duration;
 import java.time.LocalDateTime;
-import java.util.HashMap;
 import java.util.Map;
 import java.util.Objects;
 import java.util.Optional;
@@ -149,8 +148,7 @@ public class SSEClient {
             if(urlTooLongForAGet || request.getPayload().isPresent()) {
                 String body = request.getPayload().orElse("");
                 if(urlTooLongForAGet) {
-                    String requestPart = "{\"features\": [\"" + String.join("\",\"", request.getFeatures())  + "\"] }";
-                    body = "{\"request\": " + requestPart + request.getPayload().map(payload -> ", \"payload\": " + payload).orElse("") + "}";
+                    body = HttpRequester.bodyWithRequest(request);
                 }
                 rb = requestBuilder.setHeader("Content-type", "application/json").POST(HttpRequest.BodyPublishers.ofString(body));
             } else {
@@ -301,10 +299,21 @@ public class SSEClient {
         closed.set(true);
         return disconnect().handle((useless, error) -> {
             if(Objects.nonNull(error)) {
-                LOGGER.debug("Failed to disconnect SSE client", error);
+                LOGGER.error("Failed to disconnect SSE client", error);
             }
-            lifeProbeExecutorService.shutdown();
-            executorService.shutdown();
+
+            try {
+                lifeProbeExecutorService.shutdown();
+            } catch (Exception e) {
+                LOGGER.error("Failed to close lifeProbeExecutorService", e);
+            }
+
+            try {
+                executorService.shutdown();
+            } catch (Exception e) {
+                LOGGER.error("Failed to close executorService", e);
+            }
+
             return useless;
         });
     }

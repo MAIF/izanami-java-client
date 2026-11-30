@@ -21,7 +21,7 @@ public final class HttpRequester {
 
     public static TreeMap<String, String> queryParametersAsMap(FeatureRequest request, boolean shouldUseBodyForFeatures) {
         var maybeFeatures = request.getFeatures().stream().sorted(String::compareTo).collect(Collectors.joining(","));
-
+        var maybeProjects = request.getProjects().stream().sorted(String::compareTo).collect(Collectors.joining(","));
         var params = new TreeMap<String, String>();
         params.put("conditions", "true");
         if(!maybeFeatures.isBlank() && !shouldUseBodyForFeatures) {
@@ -32,6 +32,10 @@ public final class HttpRequester {
 
         if(!groupPart.isBlank()) {
             params.put("groups", groupPart);
+        }
+
+        if(!maybeProjects.isBlank() && !shouldUseBodyForFeatures) {
+            params.put("projects", maybeProjects);
         }
 
         Optional.ofNullable(request.getUser()).filter(str -> !str.isBlank())
@@ -69,6 +73,17 @@ public final class HttpRequester {
         return configuration.httpClient.apply(request)
                 .thenApply(resp -> responseMapper.apply(resp.body));
     }
+
+    public static String bodyWithRequest(FeatureRequest request) {
+        var selection = ResponseUtils.mapper.createObjectNode();
+        selection.set("features", ResponseUtils.mapper.valueToTree(request.getFeatures()));
+        if (!request.getProjects().isEmpty()) {
+            selection.set("projects", ResponseUtils.mapper.valueToTree(request.getProjects()));
+        }
+        return "{\"request\":" + selection
+                + request.getPayload().map(payload -> ",\"payload\":" + payload).orElse("") + "}";
+    }
+
     public static CompletableFuture<Result<Map<String, Feature>>> performRequest(
             ClientConfiguration configuration,
             FeatureRequest request
@@ -87,8 +102,7 @@ public final class HttpRequester {
             method = IzanamiHttpRequest.Method.POST;
             if(urlTooLongForGet) {
                 LOGGER.debug("a too long URL request was detected, client will put feature ids in body");
-                String requestPart = "{\"features\": [\"" + String.join("\",\"", request.getFeatures())  + "\"] }";
-                body = Optional.of("{\"request\": " + requestPart + request.getPayload().map(payload -> ", \"payload\": " + payload).orElse("") + "}");
+                body = Optional.of(bodyWithRequest(request));
             }
         }
         var r = new IzanamiHttpRequest();

@@ -89,6 +89,8 @@ public final class ResponseUtils {
 
         String name = json.get("name").asText();
         String project = json.get("project").asText();
+        Optional<String> projectId = Optional.ofNullable(json.get("projectId"))
+                .filter(node -> !node.isNull()).map(JsonNode::asText);
         JsonNode activeNode = json.get("active");
         String type = "unknown";
         if (activeNode.isNumber()) {
@@ -157,7 +159,8 @@ public final class ResponseUtils {
                         name,
                         project,
                         active,
-                        overloads)
+                        overloads,
+                        projectId)
                 );
             }
             case "string": {
@@ -185,7 +188,8 @@ public final class ResponseUtils {
                         name,
                         project,
                         active,
-                        overloads)
+                        overloads,
+                        projectId)
                 );
             }
             case "boolean": {
@@ -213,7 +217,8 @@ public final class ResponseUtils {
                         name,
                         project,
                         active,
-                        overloads)
+                        overloads,
+                        projectId)
                 );
             }
             default:

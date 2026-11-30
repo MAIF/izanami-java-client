@@ -27,12 +27,13 @@ public class FetchFeatureService implements FeatureService {
     private static final Logger LOGGER = LoggerFactory.getLogger(FetchFeatureService.class);
     private final Cache<String, Feature<?>> cache;
     private final Optional<ScheduledExecutorService> refreshScheduler;
+    private final Set<String> requestedProjects;
 
     public FetchFeatureService(ClientConfiguration configuration) {
         this.configuration = configuration;
         this.cache = Caffeine.newBuilder()
                 .build();
-
+        this.requestedProjects = new HashSet<>();
 
         if(configuration.cacheConfiguration.enabled) {
             var scheduler = Executors.newScheduledThreadPool(1);
@@ -54,10 +55,10 @@ public class FetchFeatureService implements FeatureService {
     private void refreshCache() {
         Set<String> features = cache.asMap().keySet();
         LOGGER.debug("Refreshing cache for {}", String.join(",", features));
-        if(features.isEmpty()) {
+        if(features.isEmpty() && requestedProjects.isEmpty()) {
             return;
         }
-        var request = new FeatureRequest().withFeatures(features);
+        var request = new FeatureRequest().withFeatures(features).withProjects(requestedProjects);
 
         HttpRequester
                 .performRequest(configuration, request)
@@ -83,12 +84,43 @@ public class FetchFeatureService implements FeatureService {
         return CompletableFuture.completedFuture(null);
     }
 
+    private static Optional<IzanamiResult.Result> toResult(Optional<FeatureValue> maybeValue) {
+        if(Objects.isNull(maybeValue)) {
+            // this is ugly, but we need to differentiate between a feature that is not present and a feature that is present but has null value
+            return Optional.of(new Success(new NullValue()));
+        } else if(maybeValue.isEmpty()) {
+            return Optional.empty();
+        } else {
+            return Optional.of(new Success(maybeValue.get()));
+        }
+    }
+
     @Override
     public CompletableFuture<IzanamiResult> featureValues(FeatureRequest request) {
         LOGGER.debug("Feature activation request for {}", String.join(",", request.features.keySet()));
         Set<SpecificFeatureRequest> missingFeatures = new HashSet<>();
+        Set<String> missingProjects = new HashSet<>(); // TODO SpecificProjectRequest ?
         Map<String, Result> activation  = new HashMap<>();
 
+        // Identification of missing project & features
+        request.getProjects().stream().forEach(project -> {
+            boolean shouldIgnoreCache = !configuration.cacheConfiguration.enabled;
+            if(shouldIgnoreCache || !requestedProjects.contains(project)) {
+                missingProjects.add(project);
+            } else {
+                cache.asMap().entrySet().stream().filter(entry -> entry.getValue().projectId.map(project::equals).orElse(false)).forEach(entry -> {
+                    if(!activation.containsKey(entry.getKey())) {
+                        Optional<FeatureValue> value = ((Feature)entry.getValue()).value(request.context.orElse(null), request.user, request.groups);
+                        var result = toResult(value);
+                        if (result.isPresent()) {
+                            activation.put(entry.getKey(), result.get());
+                        } else if (!request.features.containsKey(entry.getKey())) {
+                            missingFeatures.add(SpecificFeatureRequest.feature(entry.getKey()));
+                        }
+                    }
+                });
+            }
+        });
         request.features.values()
                 .forEach(f -> {
                     boolean shouldIgnoreCache = request.isCacheIgnoredFor(f.feature)
@@ -118,11 +150,13 @@ public class FetchFeatureService implements FeatureService {
             LOGGER.debug("Some features are missing in cache: {}", missingFeatures.stream().map(f -> f.feature).collect(Collectors.joining(",")));
         }
 
-        if(missingFeatures.isEmpty()) {
+
+        if(missingFeatures.isEmpty() && missingProjects.isEmpty()) {
             return CompletableFuture
                     .completedFuture(new IzanamiResult(activation, request.castStrategy.orElse(null), request.errorStrategy.orElse(configuration.errorStrategy)));
         } else {
             var missingRequest = newFeatureRequest().withSpecificFeatures(missingFeatures)
+                    .withProjects(missingProjects)
                     .withErrorStrategy(request.errorStrategy.orElse(null))
                     .withCallTimeout(request.getTimeout().orElse(null))
                     .withUser(request.user)
@@ -153,6 +187,35 @@ public class FetchFeatureService implements FeatureService {
                             });
                         } else {
                             Map<String, Feature> featuresById = featureResponse.value;
+                            if(!missingRequest.getProjects().isEmpty()) {
+                                boolean hasProjectId = featuresById.values().stream().anyMatch(f -> f.projectId.isPresent());
+                                if(hasProjectId) {
+                                    // TODO deduplicate
+                                    featuresById.entrySet().stream().filter(entry -> {
+                                        Optional<String> maybeProjectId = entry.getValue().projectId;
+                                        return maybeProjectId.map(missingProjects::contains).orElse(false);
+                                    }).forEach(entry -> {
+                                        cache.put(entry.getKey(), entry.getValue());
+                                        if(!activation.containsKey(entry.getKey())) {
+                                            Optional<FeatureValue> value = ((Feature)entry.getValue()).value(request.context.orElse(null), request.user, request.groups);
+                                            var result = toResult(value);
+                                            activation.put(entry.getKey(), result.orElseGet(() -> new Success(entry.getValue().active)));
+                                        }
+                                    });
+                                    requestedProjects.addAll(missingProjects);
+                                } else if (featuresById.isEmpty()) {
+                                    requestedProjects.addAll(missingProjects);
+                                } else {
+                                    LOGGER.error("Izanami client requested flags by project, however distant Izanami instance is no in required version for this feature to work correctly. Therefore each project request will trigger an Izanami call.");
+                                    featuresById.entrySet().stream().forEach(entry -> {
+                                        if(!activation.containsKey(entry.getKey())) {
+                                            Optional<FeatureValue> value = ((Feature)entry.getValue()).value(request.context.orElse(null), request.user, request.groups);
+                                            var result = toResult(value);
+                                            activation.put(entry.getKey(), result.orElseGet(() -> new Success(entry.getValue().active)));
+                                        }
+                                    });
+                                }
+                            }
                             missingFeatures.forEach(f -> {
                                 if(featuresById.containsKey(f.feature)) {
                                     var feature = featuresById.get(f.feature);

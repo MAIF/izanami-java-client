@@ -4,11 +4,13 @@ import com.github.benmanes.caffeine.cache.Cache;
 import com.github.benmanes.caffeine.cache.Caffeine;
 import fr.maif.ClientConfiguration;
 import fr.maif.errors.IzanamiError;
+import fr.maif.errors.IzanamiException;
 import fr.maif.features.Feature;
 import fr.maif.features.results.IzanamiResult;
 import fr.maif.features.results.IzanamiResult.Result;
 import fr.maif.features.results.IzanamiResult.Success;
 import fr.maif.features.values.FeatureValue;
+import fr.maif.features.values.NullValue;
 import fr.maif.requests.events.IzanamiEvent;
 import fr.maif.requests.events.SSEClient;
 import org.slf4j.Logger;
@@ -61,12 +63,47 @@ public class SSEFeatureService implements FeatureService {
         return this.sseClient.close();
     }
 
+    private void evaluateCachedFeature(FeatureRequest request, SpecificFeatureRequest selection, Feature feature,
+                                       Map<String, Result> activation, Map<String, SpecificFeatureRequest> scripts) {
+        Optional<FeatureValue> value = feature.value(request.context.orElse(null), request.user, request.groups);
+        if (value == null) {
+            activation.put(feature.id, new Success(new NullValue()));
+        } else if (value.isPresent()) {
+            activation.put(feature.id, new Success(value.get()));
+        } else {
+            scripts.put(selection.feature, selection);
+        }
+    }
+
+    private CompletableFuture<Map<String, Result>> fetchScripts(FeatureRequest request,
+                                                               Map<String, SpecificFeatureRequest> scripts) {
+        if (scripts.isEmpty()) {
+            return CompletableFuture.completedFuture(Collections.emptyMap());
+        }
+        var scriptRequest = request.copy().clearFeatures().withSpecificFeatures(new HashSet<>(scripts.values()));
+        scriptRequest.projects.clear();
+        return underlying.featureValues(scriptRequest).thenApply(result -> result.results);
+    }
+
     @Override
     public CompletableFuture<IzanamiResult> featureValues(FeatureRequest request) {
         LOGGER.debug("Feature states is requested for {}", String.join(",", request.features.keySet()));
         Set<SpecificFeatureRequest> missingFeatures = new HashSet<>();
-        Set<SpecificFeatureRequest> scriptFeatures = new HashSet<>();
+        Set<String> missingProjects = new HashSet<>(request.projects);
+        missingProjects.removeAll(scope.projects);
+        Map<String, SpecificFeatureRequest> scriptFeatures = new HashMap<>();
+        Set<String> selectedProjectFeatures = new HashSet<>();
         Map<String, IzanamiResult.Result> activation = new ConcurrentHashMap<>();
+
+        cache.asMap().forEach((id, feature) -> {
+            Optional<String> projectId = feature.projectId;
+            if (projectId.filter(request.projects::contains).isPresent()) {
+                selectedProjectFeatures.add(id);
+                if (!request.features.containsKey(id)) {
+                    evaluateCachedFeature(request, SpecificFeatureRequest.feature(id), feature, activation, scriptFeatures);
+                }
+            }
+        });
 
         request.features.values().forEach(f -> {
             var maybeFeature = cache.getIfPresent(f.feature);
@@ -77,10 +114,7 @@ public class SSEFeatureService implements FeatureService {
                     missingFeatures.add(f);
                 }
             } else {
-                maybeFeature.value(request.context.orElse(null), request.user, request.groups).ifPresentOrElse(active -> {
-                    LOGGER.debug("Computing activation for {} from cache, result is {}", f.feature, active);
-                    activation.put(f.feature, new Success((FeatureValue) active));
-                }, () -> scriptFeatures.add(f));
+                evaluateCachedFeature(request, f, maybeFeature, activation, scriptFeatures);
             }
         });
 
@@ -93,34 +127,78 @@ public class SSEFeatureService implements FeatureService {
         }
 
         List<CompletableFuture<Map<String, Result>>> results = new ArrayList<>();
-        if (!missingFeatures.isEmpty()) {
+        if (!missingFeatures.isEmpty() || !missingProjects.isEmpty()) {
             CompletableFuture<Map<String, Result>> missingFuture = new CompletableFuture<>();
             Duration timeout = request.getTimeout().orElse(configuration.callTimeout);
             missingFuture.completeOnTimeout(new HashMap<>(), timeout.getSeconds(), TimeUnit.SECONDS);
 
             results.add(missingFuture);
             AtomicBoolean isFirst = new AtomicBoolean(true);
+            AtomicBoolean rejected = new AtomicBoolean(false);
+            var previousScope = this.scope;
             var newScope = Optional.ofNullable(this.scope)
-                    .map(s -> s.copy().withSpecificFeatures(missingFeatures).withContext(request.context.orElse(null)).withGroups(request.groups).withUser(request.user).withPayload(request.payload.orElse(null)))
+                    .map(s -> s.copy().withSpecificFeatures(missingFeatures).withProjects(missingProjects).withContext(request.context.orElse(null)).withGroups(request.groups).withUser(request.user).withPayload(request.payload.orElse(null)))
                     .orElseGet(() -> request);
             this.scope = newScope;
 
             LOGGER.debug("Requesting {} missing features", missingFeatures.size());
             this.sseClient.reconnectWith(newScope, (connId, evtId, event) -> {
+                if (rejected.get()) {
+                    return;
+                }
                 LOGGER.debug("Received {} event in client", event.getClass().getSimpleName());
-                this.processEvent(event);
+                if (!missingProjects.isEmpty() && isFirst.get()
+                        && !(event instanceof IzanamiEvent.FeatureStates && connId.equals(evtId))) {
+                    // The initial snapshot supersedes preceding events; keep the old cache untouched until validation.
+                    return;
+                }
                 if(isFirst.get() && event instanceof IzanamiEvent.FeatureStates && connId.equals(evtId)) {
                     LOGGER.debug("Receiving response for missing features");
                     isFirst.set(false);
                     var states = (IzanamiEvent.FeatureStates) event;
+                    if (!missingProjects.isEmpty() && states.features.values().stream().anyMatch(feature -> {
+                        Optional<String> projectId = feature.projectId;
+                        return projectId.isEmpty() || projectId.get().isBlank();
+                    })) {
+                        rejected.set(true);
+                        this.scope = previousScope;
+                        // Reject the whole snapshot before touching the cache, then restore the previous subscription.
+                        this.sseClient.reconnectWith(previousScope, (connection, eventId, restoredEvent) -> processEvent(restoredEvent));
+                        missingFuture.completeExceptionally(new IzanamiException(
+                                "SSE project requests require a non-blank projectId on every feature in the initial state"));
+                        return;
+                    }
+                    this.processEvent(event);
                     Map<String, IzanamiResult.Result> missingResults = new HashMap<>();
-                    states.features.forEach((key, value) -> {
-                        LOGGER.debug("Received {} for feature {}", value.active, key);
-                        cache.put(key, value);
-                        missingResults.put(key, new IzanamiResult.Success(value.active));
-                    });
-
-                    missingFuture.complete(missingResults);
+                    try {
+                        if (!request.projects.isEmpty()) {
+                            selectedProjectFeatures.clear();
+                            scriptFeatures.clear();
+                        }
+                        states.features.forEach((key, value) -> {
+                            LOGGER.debug("Received {} for feature {}", value.active, key);
+                            Optional<String> projectId = value.projectId;
+                            boolean selectedByProject = projectId.filter(request.projects::contains).isPresent();
+                            if (selectedByProject) {
+                                selectedProjectFeatures.add(key);
+                            }
+                            if (request.features.containsKey(key) || selectedByProject) {
+                                if (!request.projects.isEmpty()) {
+                                    Optional<FeatureValue> localValue = value.value(request.context.orElse(null), request.user, request.groups);
+                                    if (localValue != null && localValue.isEmpty()) {
+                                        scriptFeatures.put(key, request.features.getOrDefault(key, SpecificFeatureRequest.feature(key)));
+                                        return;
+                                    }
+                                }
+                                missingResults.put(key, new IzanamiResult.Success(value.active));
+                            }
+                        });
+                        missingFuture.complete(missingResults);
+                    } catch (RuntimeException error) {
+                        missingFuture.completeExceptionally(error);
+                    }
+                } else {
+                    this.processEvent(event);
                 }
             }).exceptionally(e -> {
                 // On intentional cancellation (disconnect() during reconnect),
@@ -138,26 +216,32 @@ public class SSEFeatureService implements FeatureService {
             });
         }
 
-        // TODO there might be an optimization to do here, in case we got both missing and script features,
-        // we would simply need to retrieve missingFeature query result to get our script feature status
-        if (!scriptFeatures.isEmpty()) {
-            if (LOGGER.isDebugEnabled()) {
-                LOGGER.debug("Some script feature are requested : {}", missingFeatures.stream().map(f -> f.feature).collect(Collectors.joining(",")));
-            }
-
-            results.add(underlying.featureValues(request.copy().clearFeatures().withSpecificFeatures(scriptFeatures)).thenApply(r -> r.results));
+        if (request.projects.isEmpty() && !scriptFeatures.isEmpty()) {
+            results.add(fetchScripts(request, scriptFeatures));
         }
 
         LOGGER.debug("Will wait for {} queries", results.size());
-        return CompletableFuture.allOf(results.toArray(new CompletableFuture[0])).thenApply(useless -> {
+        return CompletableFuture.allOf(results.toArray(new CompletableFuture[0])).thenCompose(useless -> {
             results.forEach(cf -> {
                 var act = cf.join();
                 act.entrySet().stream()
                         .filter(entry -> Objects.nonNull(entry.getValue()) && Objects.nonNull(entry.getKey()))
                         .forEach(entry -> activation.put(entry.getKey(), entry.getValue()));
             });
+            // Project snapshots may discover scripts on the first request. Fetch them once, after validation,
+            // and merge last so neither their values nor their errors can be replaced by SSE activations.
+            return request.projects.isEmpty()
+                    ? CompletableFuture.<Map<String, Result>>completedFuture(Collections.emptyMap())
+                    : fetchScripts(request, scriptFeatures);
+        }).thenApply(scriptResults -> {
+            activation.putAll(scriptResults);
             // ConcurrentHashMap does not support null values, therefore we switch to a simple HashMap
             var activationWithMaybeNulls = new HashMap<String, Result>();
+            activation.forEach((id, result) -> {
+                if (request.features.containsKey(id) || selectedProjectFeatures.contains(id)) {
+                    activationWithMaybeNulls.put(id, result);
+                }
+            });
             request.features.values().stream().map(f -> f.feature).forEach(id -> {
                 if (!activation.containsKey(id)) {
                     var errorStrategy = request.errorStrategyFor(id).orElseGet(() -> configuration.errorStrategy);
