@@ -61,6 +61,56 @@ class FetchProjectTest {
     }
 
     @Test
+    void recomputes_cached_project_and_named_features_including_null_values() {
+        ObjectNode contextual = ResponseUtils.mapper.valueToTree(feature("contextual", false)
+                .withOverload(overload(false)).withOverload("enabled", overload(true)));
+        contextual.put("projectId", "p");
+        ObjectNode nullable = ResponseUtils.mapper.valueToTree(feature("nullable", "value")
+                .withOverload(overload("value", false)));
+        nullable.putNull("active");
+        nullable.put("projectId", "p");
+        var features = ResponseUtils.mapper.createObjectNode();
+        features.set("contextual", contextual);
+        features.set("nullable", nullable);
+        server.stubFor(get(urlPathEqualTo("/api/v2/features"))
+                .withQueryParam("projects", equalTo("p"))
+                .willReturn(okJson(features.toString())));
+
+        assertThat(client.featureValues(newFeatureRequest().withProject("p")).join().stringValue("nullable")).isNull();
+        var cached = client.featureValues(newFeatureRequest().withProject("p")
+                .withFeature("nullable").withContext("enabled")).join();
+        assertThat(cached.booleanValue("contextual")).isTrue();
+        assertThat(cached.stringValue("nullable")).isNull();
+        server.verify(1, getRequestedFor(urlPathEqualTo("/api/v2/features")));
+    }
+
+    @Test
+    void recomputes_last_known_feature_with_request_context_after_fetch_failure() {
+        var contextual = feature("flag", false)
+                .withOverload(overload(false)).withOverload("enabled", overload(true));
+        server.stubFor(get(urlPathEqualTo("/api/v2/features"))
+                .willReturn(okJson(newResponse().withFeature("flag", contextual).toJson())));
+        assertThat(client.featureValues(newFeatureRequest().withFeature("flag")).join().booleanValue("flag")).isFalse();
+
+        server.resetAll();
+        var request = newFeatureRequest().withFeature("flag").withContext("enabled").ignoreCache(true);
+        assertThat(client.featureValues(request).join().booleanValue("flag")).isTrue();
+    }
+
+    @Test
+    void applies_error_strategy_when_last_known_feature_is_a_script() {
+        var script = feature("flag", true).withOverload(overload(true).withScript("wasm"));
+        server.stubFor(get(urlPathEqualTo("/api/v2/features"))
+                .willReturn(okJson(newResponse().withFeature("flag", script).toJson())));
+        assertThat(client.featureValues(newFeatureRequest().withFeature("flag")).join().booleanValue("flag")).isTrue();
+
+        server.resetAll();
+        var request = newFeatureRequest().withFeature("flag").ignoreCache(true)
+                .withErrorStrategy(FeatureClientErrorStrategy.defaultValueStrategy(false, null, null));
+        assertThat(client.featureValues(request).join().booleanValue("flag")).isFalse();
+    }
+
+    @Test
     void evaluates_project_scripts_remotely_on_initial_and_subsequent_requests() {
         server.stubFor(get(urlPathEqualTo("/api/v2/features"))
                 .withQueryParam("projects", equalTo("p"))

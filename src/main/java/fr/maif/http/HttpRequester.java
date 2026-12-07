@@ -84,7 +84,7 @@ public final class HttpRequester {
                 + request.getPayload().map(payload -> ",\"payload\":" + payload).orElse("") + "}";
     }
 
-    public static CompletableFuture<Result<Map<String, Feature>>> performRequest(
+    public static CompletableFuture<Result<Map<String, Feature<?>>>> performRequest(
             ClientConfiguration configuration,
             FeatureRequest request
     ) {

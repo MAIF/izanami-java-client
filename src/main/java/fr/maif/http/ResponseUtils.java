@@ -64,10 +64,16 @@ public final class ResponseUtils {
         }
     }
 
-    public static Result<Map<String, Feature>> parseFeatureResponse(String json) {
+    /**
+     * Parse a response containing features of potentially different value types.
+     * @param json response body
+     * @return parsed features or a JSON parsing error
+     * @throws IzanamiException if a feature has invalid conditions
+     */
+    public static Result<Map<String, Feature<?>>> parseFeatureResponse(String json) {
         try {
             return Optional.ofNullable(mapper.readValue(json, new TypeReference<Map<String, ObjectNode>>() {}))
-                    .map(map -> map.entrySet().stream()
+                    .<Map<String, Feature<?>>>map(map -> map.entrySet().stream()
                             .map(entry -> ResponseUtils.parseFeature(entry.getKey(), entry.getValue()))
                             .filter(Optional::isPresent)
                             .map(Optional::get)
@@ -82,7 +88,14 @@ public final class ResponseUtils {
     }
 
 
-    public static Optional<Feature> parseFeature(String id, ObjectNode json) {
+    /**
+     * Parse a feature whose value type is determined by the response.
+     * @param id feature identifier
+     * @param json feature data
+     * @return the parsed feature
+     * @throws IzanamiException if the feature has invalid conditions
+     */
+    public static Optional<Feature<?>> parseFeature(String id, ObjectNode json) {
         if (json.isNull()) {
             return Optional.empty();
         }
@@ -100,7 +113,7 @@ public final class ResponseUtils {
         } else if (activeNode.isBoolean()) {
             type = "boolean";
         } else if(activeNode.isNull()) {
-            ObjectNode conditions = (ObjectNode) json.get("conditions");
+            JsonNode conditions = featureConditions(json);
             try {
                 // when "active" field is null, we try to deduce feature type from conditions.
                 var nodeById = mapper.treeToValue(conditions, new TypeReference<Map<String, ObjectNode>>() {});
@@ -136,7 +149,7 @@ public final class ResponseUtils {
         switch (type) {
             case "number": {
                 BigDecimal active = json.get("active").isNull() ? null : json.get("active").decimalValue();
-                ObjectNode conditions = (ObjectNode) json.get("conditions");
+                JsonNode conditions = featureConditions(json);
                 Map<String, FeatureOverload<NumberValue>> overloads = new HashMap<>();
                 try {
                     var nodeById = mapper.treeToValue(conditions, new TypeReference<Map<String, ObjectNode>>() {
@@ -165,7 +178,7 @@ public final class ResponseUtils {
             }
             case "string": {
                 String active = json.get("active").isNull() ? null : json.get("active").asText();
-                ObjectNode conditions = (ObjectNode) json.get("conditions");
+                JsonNode conditions = featureConditions(json);
                 Map<String, FeatureOverload<StringValue>> overloads = new HashMap<>();
                 try {
                     var nodeById = mapper.treeToValue(conditions, new TypeReference<Map<String, ObjectNode>>() {
@@ -194,7 +207,7 @@ public final class ResponseUtils {
             }
             case "boolean": {
                 boolean active = json.get("active").asBoolean();
-                ObjectNode conditions = (ObjectNode) json.get("conditions");
+                JsonNode conditions = featureConditions(json);
                 Map<String, FeatureOverload<BooleanValue>> overloads = new HashMap<>();
                 try {
                     var nodeById = mapper.treeToValue(conditions, new TypeReference<Map<String, ObjectNode>>() {
@@ -225,6 +238,14 @@ public final class ResponseUtils {
                 throw new IzanamiException(
                         "Invalid type for active field response from Izanami: " + activeNode.getNodeType());
         }
+    }
+
+    private static JsonNode featureConditions(ObjectNode feature) {
+        JsonNode conditions = feature.get("conditions");
+        if (conditions == null || !conditions.isObject()) {
+            throw new IzanamiException("Invalid feature conditions: expected an object");
+        }
+        return conditions;
     }
 
     static Optional<FeatureOverload<BooleanValue>> parseFeatureOverload(ObjectNode node) {

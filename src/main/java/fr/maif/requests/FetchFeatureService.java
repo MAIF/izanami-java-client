@@ -3,14 +3,11 @@ package fr.maif.requests;
 import com.github.benmanes.caffeine.cache.Cache;
 import com.github.benmanes.caffeine.cache.Caffeine;
 import fr.maif.ClientConfiguration;
-import fr.maif.errors.IzanamiError;
+import fr.maif.FeatureClientErrorStrategy;
 import fr.maif.features.Feature;
 import fr.maif.features.results.IzanamiResult;
-import fr.maif.features.results.IzanamiResult.Error;
 import fr.maif.features.results.IzanamiResult.Result;
 import fr.maif.features.results.IzanamiResult.Success;
-import fr.maif.features.values.FeatureValue;
-import fr.maif.features.values.NullValue;
 import fr.maif.http.HttpRequester;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -48,7 +45,7 @@ public class FetchFeatureService implements FeatureService {
         }
     }
 
-    private void putValuesInCache(Map<String, Feature> features) {
+    private void putValuesInCache(Map<String, Feature<?>> features) {
         features.forEach(cache::put);
     }
 
@@ -84,15 +81,14 @@ public class FetchFeatureService implements FeatureService {
         return CompletableFuture.completedFuture(null);
     }
 
-    private static Optional<IzanamiResult.Result> toResult(Optional<FeatureValue> maybeValue) {
-        if(Objects.isNull(maybeValue)) {
-            // this is ugly, but we need to differentiate between a feature that is not present and a feature that is present but has null value
-            return Optional.of(new Success(new NullValue()));
-        } else if(maybeValue.isEmpty()) {
-            return Optional.empty();
-        } else {
-            return Optional.of(new Success(maybeValue.get()));
+    private Result errorOrLastKnown(String id, FeatureRequest request, FeatureClientErrorStrategy<?> strategy, String message) {
+        if (!strategy.lastKnownFallbackAllowed) {
+            return FeatureEvaluation.error(strategy, message);
         }
+        return Optional.ofNullable(cache.getIfPresent(id))
+                .flatMap(feature -> FeatureEvaluation.evaluateValue(feature, request))
+                .<Result>map(Success::new)
+                .orElseGet(() -> FeatureEvaluation.error(strategy, message));
     }
 
     @Override
@@ -110,8 +106,7 @@ public class FetchFeatureService implements FeatureService {
             } else {
                 cache.asMap().entrySet().stream().filter(entry -> entry.getValue().projectId.map(project::equals).orElse(false)).forEach(entry -> {
                     if(!activation.containsKey(entry.getKey())) {
-                        Optional<FeatureValue> value = ((Feature)entry.getValue()).value(request.context.orElse(null), request.user, request.groups);
-                        var result = toResult(value);
+                        var result = FeatureEvaluation.evaluate(entry.getValue(), request);
                         if (result.isPresent()) {
                             activation.put(entry.getKey(), result.get());
                         } else if (!request.features.containsKey(entry.getKey())) {
@@ -128,20 +123,17 @@ public class FetchFeatureService implements FeatureService {
                     if(shouldIgnoreCache) {
                         missingFeatures.add(f);
                     } else {
-                       Optional<Feature> maybeCachedFeature = Optional.ofNullable(cache.getIfPresent(f.feature));
+                       Optional<Feature<?>> maybeCachedFeature = Optional.ofNullable(cache.getIfPresent(f.feature));
                        if(maybeCachedFeature.isEmpty()) {
                            missingFeatures.add(f);
                        } else {
                            var feature = maybeCachedFeature.get();
-                           Optional<FeatureValue> value =  feature.value(request.context.orElse(null), request.user, request.groups);
-                           if(Objects.isNull(value)) {
-                               // this is ugly, but we need to differentiate between a feature that is not present and a feature that is present but has null value
-                               activation.put(f.feature, new Success(new NullValue()));
-                           } else if(value.isEmpty()) {
-                                 missingFeatures.add(f);
-                            } else {
-                                 activation.put(f.feature, new Success(value.get()));
-                            }
+                           var result = FeatureEvaluation.evaluate(feature, request);
+                           if (result.isPresent()) {
+                               activation.put(f.feature, result.get());
+                           } else {
+                               missingFeatures.add(f);
+                           }
 
                        }
                     }
@@ -171,34 +163,20 @@ public class FetchFeatureService implements FeatureService {
                             LOGGER.error("Failed to retrieve features : {}", errorMsg);
                             missingFeatures.forEach(f -> {
                                 var errorStrategy = missingRequest.errorStrategyFor(f.feature).orElseGet(() -> configuration.errorStrategy);
-                                if(!errorStrategy.lastKnownFallbackAllowed) {
-                                    activation.put(f.feature, new Error(errorStrategy, new IzanamiError(errorMsg)));
-                                } else {
-                                    Result res = Optional.ofNullable(cache.getIfPresent(f.feature))
-                                            .flatMap(feat -> feat.value(missingRequest.context.orElse(null), missingRequest.user, missingRequest.groups))
-                                            .map(value -> {
-                                                Result r = new Success(value);
-                                                return r;
-                                            })
-                                            .orElseGet(() -> new Error(errorStrategy, new IzanamiError(errorMsg)));
-
-                                    activation.put(f.feature, res);
-                                }
+                                activation.put(f.feature, errorOrLastKnown(f.feature, missingRequest, errorStrategy, errorMsg));
                             });
                         } else {
-                            Map<String, Feature> featuresById = featureResponse.value;
+                            Map<String, Feature<?>> featuresById = featureResponse.value;
                             if(!missingRequest.getProjects().isEmpty()) {
                                 boolean hasProjectId = featuresById.values().stream().anyMatch(f -> f.projectId.isPresent());
                                 if(hasProjectId) {
                                     // TODO deduplicate
                                     featuresById.entrySet().stream().filter(entry -> {
-                                        Optional<String> maybeProjectId = entry.getValue().projectId;
-                                        return maybeProjectId.map(missingProjects::contains).orElse(false);
+                                        return FeatureEvaluation.belongsToProject(entry.getValue(), missingProjects);
                                     }).forEach(entry -> {
                                         cache.put(entry.getKey(), entry.getValue());
                                         if(!activation.containsKey(entry.getKey())) {
-                                            Optional<FeatureValue> value = ((Feature)entry.getValue()).value(request.context.orElse(null), request.user, request.groups);
-                                            var result = toResult(value);
+                                            var result = FeatureEvaluation.evaluate(entry.getValue(), request);
                                             activation.put(entry.getKey(), result.orElseGet(() -> new Success(entry.getValue().active)));
                                         }
                                     });
@@ -209,8 +187,7 @@ public class FetchFeatureService implements FeatureService {
                                     LOGGER.error("Izanami client requested flags by project, however distant Izanami instance is no in required version for this feature to work correctly. Therefore each project request will trigger an Izanami call.");
                                     featuresById.entrySet().stream().forEach(entry -> {
                                         if(!activation.containsKey(entry.getKey())) {
-                                            Optional<FeatureValue> value = ((Feature)entry.getValue()).value(request.context.orElse(null), request.user, request.groups);
-                                            var result = toResult(value);
+                                            var result = FeatureEvaluation.evaluate(entry.getValue(), request);
                                             activation.put(entry.getKey(), result.orElseGet(() -> new Success(entry.getValue().active)));
                                         }
                                     });
@@ -222,21 +199,9 @@ public class FetchFeatureService implements FeatureService {
                                     cache.put(f.feature, feature);
                                     activation.put(f.feature, new Success(feature.active));
                                 } else {
-                                    // TODO deduplicate this
                                     var errorStrategy = request.errorStrategyFor(f.feature).orElseGet(() -> configuration.errorStrategy);
-                                    String errorMessage = "Missing feature in Izanami response : " + f.feature +". Either this feature has been deleted or your key is not authorized for it.";
-                                    if(!errorStrategy.lastKnownFallbackAllowed) {
-                                        activation.put(f.feature, new Error(errorStrategy, new IzanamiError(errorMessage)));
-                                    } else {
-                                        Result res = Optional.ofNullable(cache.getIfPresent(f.feature))
-                                                .flatMap(feat -> feat.value(request.context.orElse(null), request.user, request.groups))
-                                                .map(value -> {
-                                                    Result r = new Success(value);
-                                                    return r;
-                                                })
-                                                .orElseGet(() -> new Error(errorStrategy, new IzanamiError(errorMessage)));
-                                        activation.put(f.feature, res);
-                                    }
+                                    String errorMessage = FeatureEvaluation.missingFeatureMessage(f.feature);
+                                    activation.put(f.feature, errorOrLastKnown(f.feature, request, errorStrategy, errorMessage));
                                 }
                             });
                         }
@@ -244,23 +209,9 @@ public class FetchFeatureService implements FeatureService {
                     }).exceptionally(ex -> {
                         LOGGER.error("Failed to query remote Izanami", ex);
                         missingFeatures.forEach(f -> {
-                            // TODO deduplicate this
                             var errorStrategy = request.errorStrategyFor(f.feature).orElseGet(() -> configuration.errorStrategy);
-                            String errorMessage = "Missing feature in Izanami response : " + f.feature +". Either this feature has been deleted or your key is not authorized for it.";
-                            if(!errorStrategy.lastKnownFallbackAllowed) {
-                                activation.put(f.feature, new Error(errorStrategy, new IzanamiError(errorMessage)));
-                            } else {
-                            
-                                Result res = Optional.ofNullable(cache.getIfPresent(f.feature))
-                                .flatMap(feat -> feat.value(request.context.orElse(null), request.user, request.groups))
-                                    .map(value -> {
-                                        Result r = new Success(value);
-                                        return r;
-                                    })
-                                    .orElseGet(() -> new Error(errorStrategy, new IzanamiError(errorMessage)));
-
-                                activation.put(f.feature, res);
-                            }
+                            String errorMessage = FeatureEvaluation.missingFeatureMessage(f.feature);
+                            activation.put(f.feature, errorOrLastKnown(f.feature, request, errorStrategy, errorMessage));
                         });
                         return new IzanamiResult(activation, request.castStrategy.orElse(configuration.castStrategy), request.errorStrategy.orElse(configuration.errorStrategy));
                     });

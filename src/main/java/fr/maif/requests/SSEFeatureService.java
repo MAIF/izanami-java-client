@@ -3,14 +3,10 @@ package fr.maif.requests;
 import com.github.benmanes.caffeine.cache.Cache;
 import com.github.benmanes.caffeine.cache.Caffeine;
 import fr.maif.ClientConfiguration;
-import fr.maif.errors.IzanamiError;
 import fr.maif.errors.IzanamiException;
 import fr.maif.features.Feature;
 import fr.maif.features.results.IzanamiResult;
 import fr.maif.features.results.IzanamiResult.Result;
-import fr.maif.features.results.IzanamiResult.Success;
-import fr.maif.features.values.FeatureValue;
-import fr.maif.features.values.NullValue;
 import fr.maif.requests.events.IzanamiEvent;
 import fr.maif.requests.events.SSEClient;
 import org.slf4j.Logger;
@@ -28,7 +24,7 @@ import java.util.stream.Collectors;
 public class SSEFeatureService implements FeatureService {
     private static final Logger LOGGER = LoggerFactory.getLogger(SSEFeatureService.class);
     private final SSEClient sseClient;
-    private final Cache<String, Feature> cache;
+    private final Cache<String, Feature<?>> cache;
     private FeatureRequest scope = FeatureRequest.newFeatureRequest();
     private FetchFeatureService underlying;
     private ClientConfiguration configuration;
@@ -63,13 +59,11 @@ public class SSEFeatureService implements FeatureService {
         return this.sseClient.close();
     }
 
-    private void evaluateCachedFeature(FeatureRequest request, SpecificFeatureRequest selection, Feature feature,
+    private void evaluateCachedFeature(FeatureRequest request, SpecificFeatureRequest selection, Feature<?> feature,
                                        Map<String, Result> activation, Map<String, SpecificFeatureRequest> scripts) {
-        Optional<FeatureValue> value = feature.value(request.context.orElse(null), request.user, request.groups);
-        if (value == null) {
-            activation.put(feature.id, new Success(new NullValue()));
-        } else if (value.isPresent()) {
-            activation.put(feature.id, new Success(value.get()));
+        var result = FeatureEvaluation.evaluate(feature, request);
+        if (result.isPresent()) {
+            activation.put(feature.id, result.get());
         } else {
             scripts.put(selection.feature, selection);
         }
@@ -96,8 +90,7 @@ public class SSEFeatureService implements FeatureService {
         Map<String, IzanamiResult.Result> activation = new ConcurrentHashMap<>();
 
         cache.asMap().forEach((id, feature) -> {
-            Optional<String> projectId = feature.projectId;
-            if (projectId.filter(request.projects::contains).isPresent()) {
+            if (FeatureEvaluation.belongsToProject(feature, request.projects)) {
                 selectedProjectFeatures.add(id);
                 if (!request.features.containsKey(id)) {
                     evaluateCachedFeature(request, SpecificFeatureRequest.feature(id), feature, activation, scriptFeatures);
@@ -177,15 +170,13 @@ public class SSEFeatureService implements FeatureService {
                         }
                         states.features.forEach((key, value) -> {
                             LOGGER.debug("Received {} for feature {}", value.active, key);
-                            Optional<String> projectId = value.projectId;
-                            boolean selectedByProject = projectId.filter(request.projects::contains).isPresent();
+                            boolean selectedByProject = FeatureEvaluation.belongsToProject(value, request.projects);
                             if (selectedByProject) {
                                 selectedProjectFeatures.add(key);
                             }
                             if (request.features.containsKey(key) || selectedByProject) {
                                 if (!request.projects.isEmpty()) {
-                                    Optional<FeatureValue> localValue = value.value(request.context.orElse(null), request.user, request.groups);
-                                    if (localValue != null && localValue.isEmpty()) {
+                                    if (FeatureEvaluation.evaluate(value, request).isEmpty()) {
                                         scriptFeatures.put(key, request.features.getOrDefault(key, SpecificFeatureRequest.feature(key)));
                                         return;
                                     }
@@ -245,8 +236,8 @@ public class SSEFeatureService implements FeatureService {
             request.features.values().stream().map(f -> f.feature).forEach(id -> {
                 if (!activation.containsKey(id)) {
                     var errorStrategy = request.errorStrategyFor(id).orElseGet(() -> configuration.errorStrategy);
-                    String errorMessage = "Missing feature in Izanami response : " + id + ". Either this feature has been deleted or your key is not authorized for it.";
-                    activationWithMaybeNulls.put(id, new IzanamiResult.Error(errorStrategy, new IzanamiError(errorMessage)));
+                    String errorMessage = FeatureEvaluation.missingFeatureMessage(id);
+                    activationWithMaybeNulls.put(id, FeatureEvaluation.error(errorStrategy, errorMessage));
                 } else {
                     activationWithMaybeNulls.put(id, activation.get(id));
                 }
