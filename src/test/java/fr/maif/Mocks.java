@@ -9,6 +9,7 @@ import com.fasterxml.jackson.databind.node.TextNode;
 import com.fasterxml.jackson.databind.node.ValueNode;
 import com.fasterxml.jackson.datatype.jdk8.Jdk8Module;
 import com.fasterxml.jackson.datatype.jsr310.JavaTimeModule;
+import com.github.tomakehurst.wiremock.client.MappingBuilder;
 import fr.maif.http.ResponseUtils;
 
 import java.math.BigDecimal;
@@ -17,6 +18,8 @@ import java.time.LocalDateTime;
 import java.time.ZoneOffset;
 import java.util.*;
 import java.util.stream.Collectors;
+
+import static com.github.tomakehurst.wiremock.client.WireMock.*;
 
 public class Mocks {
     private static final Random generator = new Random();
@@ -98,6 +101,24 @@ public class Mocks {
 
     public static MockedIzanamiResponse newResponse() {
         return new MockedIzanamiResponse();
+    }
+
+    static MappingBuilder featureSelection(boolean longUrl, String endpoint, String payload, String... features) {
+        String path = "/api/v2/" + (longUrl ? "_" : "") + endpoint;
+        MappingBuilder mapping = longUrl || payload != null
+                ? post(urlPathEqualTo(path))
+                : get(urlPathEqualTo(path));
+        if (longUrl) {
+            String body = "{\"request\":{\"features\":" + mapper.valueToTree(Arrays.asList(features))
+                    + "}" + (payload == null ? "" : ",\"payload\":" + payload) + "}";
+            mapping.withRequestBody(equalToJson(body, true, false));
+        } else {
+            mapping.withQueryParam("features", equalTo(String.join(",", features)));
+            if (payload != null) {
+                mapping.withRequestBody(equalToJson(payload));
+            }
+        }
+        return mapping;
     }
 
 

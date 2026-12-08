@@ -2,6 +2,7 @@ package fr.maif;
 
 import fr.maif.http.ResponseUtils;
 import fr.maif.requests.FeatureRequest;
+import org.junit.jupiter.api.Test;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
@@ -23,11 +24,11 @@ import static fr.maif.requests.IzanamiConnectionInformation.connectionInformatio
 import static java.util.concurrent.TimeUnit.SECONDS;
 
 public class Sandbox {
-    //@Test
+    @Test
     public void foo() throws URISyntaxException, IOException, InterruptedException {
-        String clientId = "tenant_ArfEn0nS2O8uK6La";
-        String clientSecret = "v34NojGKFd2IuPSPhTHyM00VZiJD6yNBJKqZvAiVz3Z4TAzeNmbHOjJnqEspeF0x";
-        String f1 = "e4b0d23e-89da-4ebf-a906-8388ab625816";
+        String clientId = "maif_Rc3KTj8u1ZuGUWer";
+        String clientSecret = "m4yWJLZsFuvhAjzOcXGZ6QoTBok5V9F4uEEWBOiLBkQnNwuvVBGuJr8B95yeqgnp";
+        String f1 = "a674aa99-572f-4199-ab3a-db43fd82dafe";
 
         var client = IzanamiClient.newBuilder(
                 connectionInformation()
@@ -46,10 +47,12 @@ public class Sandbox {
         System.out.println("Client is loaded");
 
         var result = client.booleanValue(FeatureRequest.newSingleFeatureRequest(f1)).join();
-        var result2 = client.booleanValue(FeatureRequest.newSingleFeatureRequest(f1).withContext("dev/bar")).join();
-        var result3 = client.booleanValue(FeatureRequest.newSingleFeatureRequest(f1)).join();
 
-        System.out.println(result3);
+        System.out.println(result.booleanValue());
+
+        result = client.booleanValue(FeatureRequest.newSingleFeatureRequest(f1).withUser("clement")).join();
+        System.out.println(result.booleanValue());
+        Thread.sleep(60_000);
     }
 
 
